@@ -17,6 +17,13 @@ import dnf.sack
 import libdnf.transaction
 
 PLUGIN_CONF = 'protected-kmods'
+KERNEL_SUBPACKAGES = ("", "-core", "-modules", "-modules-core", "-modules-extra")
+
+
+def kernel_families(po, families):
+    """Return the families (e.g. "kernel-clk6.18") whose packages po requires by name."""
+    required = {str(req).split(' ', 1)[0] for req in po.requires}
+    return {family for family in families if required & {family + s for s in KERNEL_SUBPACKAGES}}
 
 
 def evr_key(po, sack):
@@ -77,6 +84,9 @@ class ProtectedKmodsPlugin(dnf.Plugin):
         elif type(kmod_names) != list:
             logger.warning(f'Invalid config in {config_file}: kmod_names should be a list or a string')
             return
+        # CLK configs name the plain variant clk6.18-base; its kernel is kernel-clk6.18-core
+        if variant is not None and variant.endswith("-base"):
+            variant = variant[:-len("-base")]
         if variant not in self.protected_kmods:
             self.protected_kmods[variant] = []
         self.protected_kmods[variant].extend(kmod_names)
@@ -89,6 +99,28 @@ class ProtectedKmodsPlugin(dnf.Plugin):
             if print_warning:
                 logger.warning(f'Invalid config in {config_file}: {error}')
             return default
+
+
+    def _kmods_by_kernel_family(self, sack):
+        """A kmod's family is the kernel it, or an installed subpackage, requires,
+        so configs naming a meta package work. The configured variant applies
+        only when no installed package requires a kernel.
+        """
+        installed = sack.query().installed()
+        # kernel-modules-core belongs to the kernel family; it is not one
+        known = {po.name[:-len("-core")] for po in sack.query().filter(name__glob = "kernel*-core")
+                 if not po.name.endswith("-modules-core")}
+        families = {}
+        for variant, kmod_names in self.protected_kmods.items():
+            for kmod_name in kmod_names:
+                found = False
+                for po in installed.filter(name__glob = [kmod_name, f"{kmod_name}-*"]):
+                    for family in kernel_families(po, known):
+                        families.setdefault(family, set()).add(po.name)
+                        found = True
+                if not found:
+                    families.setdefault(f"kernel-{variant}" if variant else "kernel", set()).add(kmod_name)
+        return {family: sorted(names) for family, names in families.items()}
 
 
     def sack(self):
@@ -113,11 +145,8 @@ class ProtectedKmodsPlugin(dnf.Plugin):
             print("No installed kernels found")
             return
 
-        for variant in self.protected_kmods:
-            if variant is not None:
-                cvariant = f"-{variant}"
-            else:
-                cvariant = ""
+        for family, kmod_names in self._kmods_by_kernel_family(sack).items():
+            cvariant = family[len("kernel"):]
             # check installed
             installed_kernels = list(sack.query().installed().filter(name = f"kernel{cvariant}-core"))
             installed_kernels = sorted(installed_kernels, reverse = True, key = lambda p: evr_key(p, sack))
@@ -135,7 +164,7 @@ class ProtectedKmodsPlugin(dnf.Plugin):
                     string_kernels = '\n  '.join([str(elem) for elem in available_kernels])
                     print_cmd(is_cli, f'\nAvailable kernel(s):\n  {str(string_kernels)}')
 
-            for kmod_name in self.protected_kmods[variant]:
+            for kmod_name in kmod_names:
                 installed_modules = list(sack.query().installed().filter(name = kmod_name))
                 available_modules = list(sack.query().available().filter(name = kmod_name).difference(dkms_kmod_modules))
                 if len(available_modules) == 0:
